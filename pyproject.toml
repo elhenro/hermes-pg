@@ -1,0 +1,47 @@
+[project]
+name = "hermes-pg"
+version = "0.3.0"
+description = "Postgres+pgvector backend for Hermes Agent — memory provider plugin, plus tooling for future Hermes/PG integrations"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Henry Schober" }]
+keywords = ["hermes-agent", "memory", "pgvector", "postgres", "rag", "semantic-search"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Software Development :: Libraries",
+]
+dependencies = [
+  "psycopg2-binary>=2.9.9",
+  "requests>=2.31.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=7.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/elhenro/hermes-pg"
+Repository = "https://github.com/elhenro/hermes-pg"
+Issues = "https://github.com/elhenro/hermes-pg/issues"
+
+# Install model
+# -------------
+# This repo is not distributed via PyPI. The plugin directory uses a
+# hyphenated name (`hermes-pg-memory/`) so Hermes Agent's plugin loader
+# can resolve it by id; that name is not a valid Python module name and
+# cannot be imported directly.
+#
+# Install:
+#   1. git clone this repo
+#   2. ln -s "$PWD/hermes-pg-memory" ~/.hermes/plugins/hermes-pg-memory
+#   3. pip install -r hermes-pg-memory/requirements.txt
+#
+# This pyproject.toml carries metadata only — do not rely on
+# `pip install hermes-pg` to install the plugin.

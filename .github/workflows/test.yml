@@ -1,0 +1,74 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: hermes
+          POSTGRES_USER: hermes
+          POSTGRES_PASSWORD: hermes
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U hermes"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+      ollama:
+        image: ollama/ollama:latest
+        ports:
+          - 11434:11434
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install deps
+        run: |
+          pip install --upgrade pip
+          pip install -r hermes-pg-memory/requirements.txt
+          pip install pytest
+
+      - name: Apply init.sql
+        env:
+          PGPASSWORD: hermes
+        run: psql -h localhost -U hermes -d hermes -f infra/init.sql
+
+      - name: Pull embedding model
+        run: |
+          for i in 1 2 3 4 5; do
+            curl -sf http://localhost:11434/api/tags && break
+            sleep 3
+          done
+          curl -sf http://localhost:11434/api/pull -d '{"name":"nomic-embed-text"}'
+
+      - name: Run integration tests
+        env:
+          HERMES_PG_DSN: postgresql://hermes:hermes@localhost:5432/hermes
+        run: python tests/test_integration.py
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install ruff
+        run: pip install ruff
+      - name: Ruff check
+        run: ruff check hermes-pg-memory tests infra

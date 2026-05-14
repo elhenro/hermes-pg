@@ -1,0 +1,7 @@
+name: hermes-pg-memory
+version: 0.3.0
+description: "Postgres-backed memory provider with pgvector semantic search, session tracking, research storage, entities, and analytics. Self-hosted, local-first, no API keys. Auto-starts Docker container when available."
+hooks:
+  - on_session_end
+  - on_memory_write
+  - on_delegation
