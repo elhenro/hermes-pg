@@ -637,6 +637,7 @@ class HermesPgMemoryProvider(MemoryProvider):
             return
         try:
             self._store.upsert_session(session_id=sid)
+            # semantic memory (existing behavior — truncated, indexed)
             self._store.store_memory(
                 content=user_content,
                 source="turn",
@@ -648,6 +649,16 @@ class HermesPgMemoryProvider(MemoryProvider):
                 source="turn",
                 session_id=sid,
                 metadata={"role": "assistant"},
+            )
+            # raw transcript mirror — full content, ordered
+            ti = self._store.next_turn_index(sid)
+            self._store.store_message(
+                session_id=sid, turn_index=ti, role="user",
+                content=user_content,
+            )
+            self._store.store_message(
+                session_id=sid, turn_index=ti + 1, role="assistant",
+                content=assistant_content,
             )
         except Exception as e:
             logger.warning("sync_turn failed: %s", e)
@@ -780,14 +791,67 @@ class HermesPgMemoryProvider(MemoryProvider):
     def on_session_end(self, messages: List[Dict[str, Any]]) -> None:
         if not self._store or not self._current_session_id:
             return
+        sid = self._current_session_id
         try:
             turn_count = sum(1 for m in messages if m.get("role") == "user")
+            message_count = len(messages)
+            tool_call_count = sum(
+                len(m.get("tool_calls") or []) for m in messages
+            )
             self._store.db.execute(
-                "UPDATE sessions SET ended_at = NOW(), turn_count = %s WHERE id = %s",
-                (turn_count, self._current_session_id),
+                """UPDATE sessions SET
+                       ended_at = NOW(),
+                       turn_count = GREATEST(turn_count, %s),
+                       message_count = GREATEST(message_count, %s),
+                       tool_call_count = GREATEST(tool_call_count, %s)
+                   WHERE id = %s""",
+                (turn_count, message_count, tool_call_count, sid),
             )
         except Exception as e:
-            logger.warning("on_session_end failed: %s", e)
+            logger.warning("on_session_end stats update failed: %s", e)
+
+        # full transcript dump — fills gaps sync_turn missed (tool calls,
+        # tool results, system messages). Idempotent via (session_id,
+        # turn_index, role) probe.
+        try:
+            existing = self._store.db.fetch_all(
+                "SELECT turn_index, role FROM messages WHERE session_id = %s",
+                (sid,),
+            )
+            seen = {(int(r["turn_index"]), r["role"]) for r in existing}
+            next_idx = max((t for t, _ in seen), default=-1) + 1
+            for m in messages:
+                role = m.get("role") or "unknown"
+                content = m.get("content") or ""
+                tool_name = m.get("tool_name") or m.get("name") or ""
+                # try to keep ordering stable: prefer explicit turn_index,
+                # else append.
+                ti = m.get("turn_index")
+                if ti is None:
+                    ti = next_idx
+                    next_idx += 1
+                if (int(ti), role) in seen:
+                    continue
+                self._store.store_message(
+                    session_id=sid,
+                    turn_index=int(ti),
+                    role=role,
+                    content=str(content) if content is not None else "",
+                    tool_name=str(tool_name) if tool_name else "",
+                    tool_call_id=str(m.get("tool_call_id") or ""),
+                    tool_calls=m.get("tool_calls"),
+                    finish_reason=str(m.get("finish_reason") or ""),
+                    reasoning=str(m.get("reasoning") or ""),
+                    reasoning_content=str(m.get("reasoning_content") or ""),
+                    reasoning_details=m.get("reasoning_details"),
+                    codex_reasoning_items=m.get("codex_reasoning_items"),
+                    codex_message_items=m.get("codex_message_items"),
+                    tokens=int(m.get("token_count") or m.get("tokens") or 0),
+                    embed=False,  # bulk; skip Ollama per-row
+                )
+                seen.add((int(ti), role))
+        except Exception as e:
+            logger.warning("on_session_end transcript dump failed: %s", e)
 
     def on_memory_write(
         self,

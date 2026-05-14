@@ -11,6 +11,7 @@ module name).
 import importlib.util
 import os
 import sys
+import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -326,6 +327,178 @@ def test_cron_tracking(PgConnection, Embedder, MemoryStore):
         db.close()
 
 
+def test_transcript_mirror(PgConnection, Embedder, MemoryStore):
+    """sessions + messages with extended metadata + tool_calls + reasoning."""
+    db, store = _new_store(PgConnection, Embedder, MemoryStore)
+    try:
+        sid = f"test-transcript-{int(time.time())}"
+        store.upsert_session(
+            session_id=sid,
+            title="transcript-test",
+            model="claude-opus-4-7",
+            source="cli",
+            user_id="henro",
+            system_prompt="be terse",
+            model_config={"max_tokens": 4096, "temperature": 0.3},
+            api_call_count=3,
+            cache_read_tokens=100, cache_write_tokens=50,
+            reasoning_tokens=200,
+            billing_provider="anthropic", billing_mode="api",
+            estimated_cost_usd=0.012,
+        )
+        # round-trip
+        row = db.fetch_one("SELECT * FROM sessions WHERE id = %s", (sid,))
+        assert row["model"] == "claude-opus-4-7", row
+        assert row["source"] == "cli"
+        assert row["user_id"] == "henro"
+        assert row["system_prompt"] == "be terse"
+        assert row["model_config"]["max_tokens"] == 4096
+        assert row["api_call_count"] == 3
+        assert row["cache_read_tokens"] == 100
+        assert row["reasoning_tokens"] == 200
+        assert row["billing_provider"] == "anthropic"
+        assert float(row["estimated_cost_usd"]) == 0.012
+
+        # messages with tool_calls + reasoning
+        store.store_message(
+            session_id=sid, turn_index=0, role="user",
+            content="run pwd", embed=False,
+        )
+        store.store_message(
+            session_id=sid, turn_index=1, role="assistant",
+            content="",
+            tool_calls=[{"id": "call_1", "name": "bash",
+                         "input": {"cmd": "pwd"}}],
+            reasoning="user wants cwd",
+            reasoning_content="think: pwd",
+            finish_reason="tool_use",
+            embed=False,
+        )
+        store.store_message(
+            session_id=sid, turn_index=2, role="tool",
+            content="/home/x", tool_call_id="call_1", tool_name="bash",
+            embed=False,
+        )
+        store.store_message(
+            session_id=sid, turn_index=3, role="assistant",
+            content="You're in /home/x", finish_reason="stop",
+            embed=False,
+        )
+        msgs = db.fetch_all(
+            "SELECT * FROM messages WHERE session_id = %s ORDER BY turn_index",
+            (sid,),
+        )
+        assert len(msgs) == 4, msgs
+        assert msgs[1]["tool_calls"][0]["name"] == "bash"
+        assert msgs[1]["reasoning"] == "user wants cwd"
+        assert msgs[1]["finish_reason"] == "tool_use"
+        assert msgs[2]["tool_call_id"] == "call_1"
+        assert msgs[2]["tool_name"] == "bash"
+
+        # turn_index helper
+        nxt = store.next_turn_index(sid)
+        assert nxt == 4, nxt
+
+        # idempotency probe
+        assert store.message_exists(sid, 0, "user")
+        assert not store.message_exists(sid, 99, "user")
+
+        print(f"ok  transcript mirror (4 msgs, tool_calls + reasoning roundtrip)")
+    finally:
+        db.close()
+
+
+def test_migrate_state_db(PgConnection, Embedder, MemoryStore):
+    """Smoke test: tiny SQLite fixture -> migrate_state_db.py -> verify."""
+    import sqlite3
+    import subprocess
+    import tempfile
+
+    db, store = _new_store(PgConnection, Embedder, MemoryStore)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            fixture = Path(td) / "state.db"
+            sq = sqlite3.connect(str(fixture))
+            sq.executescript("""
+                CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY, source TEXT NOT NULL, user_id TEXT,
+                    model TEXT, model_config TEXT, system_prompt TEXT,
+                    parent_session_id TEXT, started_at REAL NOT NULL,
+                    ended_at REAL, end_reason TEXT, message_count INTEGER DEFAULT 0,
+                    tool_call_count INTEGER DEFAULT 0, input_tokens INTEGER DEFAULT 0,
+                    output_tokens INTEGER DEFAULT 0, cache_read_tokens INTEGER DEFAULT 0,
+                    cache_write_tokens INTEGER DEFAULT 0, reasoning_tokens INTEGER DEFAULT 0,
+                    billing_provider TEXT, billing_base_url TEXT, billing_mode TEXT,
+                    estimated_cost_usd REAL, actual_cost_usd REAL, cost_status TEXT,
+                    cost_source TEXT, pricing_version TEXT, title TEXT,
+                    api_call_count INTEGER DEFAULT 0, handoff_state TEXT,
+                    handoff_platform TEXT, handoff_error TEXT
+                );
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    role TEXT NOT NULL, content TEXT, tool_call_id TEXT,
+                    tool_calls TEXT, tool_name TEXT, timestamp REAL NOT NULL,
+                    token_count INTEGER, finish_reason TEXT, reasoning TEXT,
+                    reasoning_details TEXT, codex_reasoning_items TEXT,
+                    reasoning_content TEXT, codex_message_items TEXT
+                );
+            """)
+            sid = f"migrate-fixture-{int(time.time())}"
+            sq.execute(
+                "INSERT INTO sessions (id, source, model, started_at, "
+                "input_tokens, output_tokens) VALUES (?, ?, ?, ?, ?, ?)",
+                (sid, "cli", "test-model", time.time(), 123, 456),
+            )
+            for i, (role, content) in enumerate(
+                [("user", "hi"), ("assistant", "yo"), ("user", "ok")]
+            ):
+                sq.execute(
+                    "INSERT INTO messages (session_id, role, content, timestamp) "
+                    "VALUES (?, ?, ?, ?)",
+                    (sid, role, content, time.time() + i),
+                )
+            sq.commit()
+            sq.close()
+
+            script = REPO_ROOT / "infra" / "migrate_state_db.py"
+            result = subprocess.run(
+                [sys.executable, str(script), "--db", str(fixture), "--dsn", DSN],
+                capture_output=True, text=True, timeout=30,
+            )
+            assert result.returncode == 0, f"stderr: {result.stderr}\nstdout: {result.stdout}"
+
+            row = db.fetch_one("SELECT * FROM sessions WHERE id = %s", (sid,))
+            assert row, "session not migrated"
+            assert row["source"] == "cli"
+            assert row["token_in"] == 123
+            assert row["token_out"] == 456
+
+            msgs = db.fetch_all(
+                "SELECT role, content, turn_index FROM messages WHERE session_id = %s "
+                "ORDER BY turn_index", (sid,),
+            )
+            assert len(msgs) == 3, msgs
+            assert msgs[0]["role"] == "user"
+            assert msgs[1]["role"] == "assistant"
+            assert msgs[1]["content"] == "yo"
+
+            # re-run -> idempotent on sessions, messages dedup not enforced by
+            # the script (would need unique constraint); validates session ON CONFLICT
+            result2 = subprocess.run(
+                [sys.executable, str(script), "--db", str(fixture), "--dsn", DSN],
+                capture_output=True, text=True, timeout=30,
+            )
+            assert result2.returncode == 0
+            after = db.fetch_one(
+                "SELECT COUNT(*) AS n FROM sessions WHERE id = %s", (sid,))
+            assert after["n"] == 1, "session should not duplicate"
+
+            print(f"ok  migrate_state_db (1 session, 3 messages migrated)")
+    finally:
+        db.close()
+
+
 if __name__ == "__main__":
     print("Running hermes-pg-memory integration tests...")
     print(f"DSN: {DSN}")
@@ -344,5 +517,7 @@ if __name__ == "__main__":
     test_entity_fuzzy_resolve(PgConn, Emb, Store)
     test_embedding_cache(PgConn, Emb, Store)
     test_cron_tracking(PgConn, Emb, Store)
+    test_transcript_mirror(PgConn, Emb, Store)
+    test_migrate_state_db(PgConn, Emb, Store)
     print()
     print("all tests passed")

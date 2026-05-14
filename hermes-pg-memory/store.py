@@ -216,34 +216,111 @@ class MemoryStore:
         token_out: int = 0,
         cost: float = 0.0,
         ended: bool = False,
+        # extended metadata mirroring core state.db
+        source: str = "",
+        user_id: str = "",
+        system_prompt: str = "",
+        model_config: Optional[Dict[str, Any]] = None,
+        parent_session_id: str = "",
+        end_reason: str = "",
+        message_count: int = 0,
+        tool_call_count: int = 0,
+        api_call_count: int = 0,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        reasoning_tokens: int = 0,
+        billing_provider: str = "",
+        billing_base_url: str = "",
+        billing_mode: str = "",
+        estimated_cost_usd: Optional[float] = None,
+        actual_cost_usd: Optional[float] = None,
+        cost_status: str = "",
+        cost_source: str = "",
+        pricing_version: str = "",
+        handoff_state: str = "",
+        handoff_platform: str = "",
+        handoff_error: str = "",
+        started_at: Optional[float] = None,
+        ended_at: Optional[float] = None,
     ) -> None:
-        if ended:
-            self.db.execute(
-                """INSERT INTO sessions (id, title, model, provider, platform, turn_count,
-                                         token_in, token_out, cost, ended_at)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
-                   ON CONFLICT (id) DO UPDATE SET
-                       turn_count = EXCLUDED.turn_count,
-                       token_in = sessions.token_in + EXCLUDED.token_in,
-                       token_out = sessions.token_out + EXCLUDED.token_out,
-                       cost = sessions.cost + EXCLUDED.cost,
-                       ended_at = NOW()""",
-                (session_id, title or None, model or None, provider or None,
-                 platform or None, turn_count, token_in, token_out, cost),
+        """Upsert session row. Token/cost cols accumulate; metadata is replaced
+        when non-empty. Pass `ended=True` or `ended_at` (epoch) to stamp end.
+        """
+        mc_json = json.dumps(model_config) if model_config else None
+        # started_at/ended_at as epoch floats — convert to TIMESTAMPTZ via to_timestamp
+        sa_clause = "to_timestamp(%s)" if started_at is not None else "NOW()"
+        sa_param: tuple = (started_at,) if started_at is not None else ()
+        ea_clause = "to_timestamp(%s)" if ended_at is not None else ("NOW()" if ended else "NULL")
+        ea_param: tuple = (ended_at,) if ended_at is not None else ()
+        sql = f"""
+            INSERT INTO sessions (
+                id, title, model, provider, platform, source, user_id,
+                system_prompt, model_config, parent_session_id, end_reason,
+                turn_count, message_count, tool_call_count, api_call_count,
+                token_in, token_out, cache_read_tokens, cache_write_tokens,
+                reasoning_tokens, cost, billing_provider, billing_base_url,
+                billing_mode, estimated_cost_usd, actual_cost_usd, cost_status,
+                cost_source, pricing_version, handoff_state, handoff_platform,
+                handoff_error, started_at, ended_at
+            ) VALUES (
+                %s, %s, %s, %s, %s, %s, %s,
+                %s, %s::jsonb, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, {sa_clause}, {ea_clause}
             )
-        else:
-            self.db.execute(
-                """INSERT INTO sessions (id, title, model, provider, platform, turn_count,
-                                         token_in, token_out, cost)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                   ON CONFLICT (id) DO UPDATE SET
-                       turn_count = EXCLUDED.turn_count,
-                       token_in = sessions.token_in + EXCLUDED.token_in,
-                       token_out = sessions.token_out + EXCLUDED.token_out,
-                       cost = sessions.cost + EXCLUDED.cost""",
-                (session_id, title or None, model or None, provider or None,
-                 platform or None, turn_count, token_in, token_out, cost),
-            )
+            ON CONFLICT (id) DO UPDATE SET
+                title              = COALESCE(EXCLUDED.title, sessions.title),
+                model              = COALESCE(EXCLUDED.model, sessions.model),
+                provider           = COALESCE(EXCLUDED.provider, sessions.provider),
+                platform           = COALESCE(EXCLUDED.platform, sessions.platform),
+                source             = COALESCE(EXCLUDED.source, sessions.source),
+                user_id            = COALESCE(EXCLUDED.user_id, sessions.user_id),
+                system_prompt      = COALESCE(EXCLUDED.system_prompt, sessions.system_prompt),
+                model_config       = COALESCE(EXCLUDED.model_config, sessions.model_config),
+                parent_session_id  = COALESCE(EXCLUDED.parent_session_id, sessions.parent_session_id),
+                end_reason         = COALESCE(EXCLUDED.end_reason, sessions.end_reason),
+                turn_count         = GREATEST(sessions.turn_count, EXCLUDED.turn_count),
+                message_count      = GREATEST(sessions.message_count, EXCLUDED.message_count),
+                tool_call_count    = GREATEST(sessions.tool_call_count, EXCLUDED.tool_call_count),
+                api_call_count     = GREATEST(sessions.api_call_count, EXCLUDED.api_call_count),
+                token_in           = sessions.token_in + EXCLUDED.token_in,
+                token_out          = sessions.token_out + EXCLUDED.token_out,
+                cache_read_tokens  = sessions.cache_read_tokens + EXCLUDED.cache_read_tokens,
+                cache_write_tokens = sessions.cache_write_tokens + EXCLUDED.cache_write_tokens,
+                reasoning_tokens   = sessions.reasoning_tokens + EXCLUDED.reasoning_tokens,
+                cost               = sessions.cost + EXCLUDED.cost,
+                billing_provider   = COALESCE(EXCLUDED.billing_provider, sessions.billing_provider),
+                billing_base_url   = COALESCE(EXCLUDED.billing_base_url, sessions.billing_base_url),
+                billing_mode       = COALESCE(EXCLUDED.billing_mode, sessions.billing_mode),
+                estimated_cost_usd = COALESCE(EXCLUDED.estimated_cost_usd, sessions.estimated_cost_usd),
+                actual_cost_usd    = COALESCE(EXCLUDED.actual_cost_usd, sessions.actual_cost_usd),
+                cost_status        = COALESCE(EXCLUDED.cost_status, sessions.cost_status),
+                cost_source        = COALESCE(EXCLUDED.cost_source, sessions.cost_source),
+                pricing_version    = COALESCE(EXCLUDED.pricing_version, sessions.pricing_version),
+                handoff_state      = COALESCE(EXCLUDED.handoff_state, sessions.handoff_state),
+                handoff_platform   = COALESCE(EXCLUDED.handoff_platform, sessions.handoff_platform),
+                handoff_error      = COALESCE(EXCLUDED.handoff_error, sessions.handoff_error),
+                ended_at           = COALESCE(EXCLUDED.ended_at, sessions.ended_at)
+        """
+        params = (
+            session_id, title or None, model or None, provider or None,
+            platform or None, source or None, user_id or None,
+            system_prompt or None, mc_json, parent_session_id or None,
+            end_reason or None,
+            turn_count, message_count, tool_call_count, api_call_count,
+            token_in, token_out, cache_read_tokens, cache_write_tokens,
+            reasoning_tokens, cost, billing_provider or None,
+            billing_base_url or None, billing_mode or None,
+            estimated_cost_usd, actual_cost_usd, cost_status or None,
+            cost_source or None, pricing_version or None,
+            handoff_state or None, handoff_platform or None,
+            handoff_error or None,
+        ) + sa_param + ea_param
+        self.db.execute(sql, params)
 
     # messages
 
@@ -252,19 +329,69 @@ class MemoryStore:
         session_id: str,
         turn_index: int,
         role: str,
-        content: str,
+        content: str = "",
         tool_name: str = "",
         tokens: int = 0,
+        tool_call_id: str = "",
+        tool_calls: Optional[Any] = None,
+        finish_reason: str = "",
+        reasoning: str = "",
+        reasoning_content: str = "",
+        reasoning_details: Optional[Any] = None,
+        codex_reasoning_items: Optional[Any] = None,
+        codex_message_items: Optional[Any] = None,
+        created_at: Optional[float] = None,
+        embed: bool = True,
     ) -> Optional[int]:
-        embedding_str = _vec_str(self.embedder.embed(content))
-        result = self.db.fetch_one(
-            """INSERT INTO messages (session_id, turn_index, role, content, embedding, tool_name, tokens)
-               VALUES (%s, %s, %s, %s, %s::vector, %s, %s)
-               RETURNING id""",
-            (session_id, turn_index, role, content, embedding_str,
-             tool_name or None, tokens),
-        )
+        """Store a single message. Set embed=False to skip Ollama (bulk migration)."""
+        embedding_str = _vec_str(self.embedder.embed(content)) if (embed and content) else None
+        ca_clause = "to_timestamp(%s)" if created_at is not None else "NOW()"
+        ca_param: tuple = (created_at,) if created_at is not None else ()
+        # JSONB cols accept stringified JSON or None
+        def _j(v):
+            if v is None:
+                return None
+            if isinstance(v, str):
+                return v
+            return json.dumps(v)
+        sql = f"""
+            INSERT INTO messages (
+                session_id, turn_index, role, content, embedding, tool_name,
+                tokens, tool_call_id, tool_calls, finish_reason, reasoning,
+                reasoning_content, reasoning_details, codex_reasoning_items,
+                codex_message_items, created_at
+            ) VALUES (
+                %s, %s, %s, %s, %s::vector, %s,
+                %s, %s, %s::jsonb, %s, %s,
+                %s, %s::jsonb, %s::jsonb,
+                %s::jsonb, {ca_clause}
+            ) RETURNING id
+        """
+        params = (
+            session_id, turn_index, role, content or None, embedding_str,
+            tool_name or None, tokens or None, tool_call_id or None,
+            _j(tool_calls), finish_reason or None, reasoning or None,
+            reasoning_content or None, _j(reasoning_details),
+            _j(codex_reasoning_items), _j(codex_message_items),
+        ) + ca_param
+        result = self.db.fetch_one(sql, params)
         return result["id"] if result else None
+
+    def next_turn_index(self, session_id: str) -> int:
+        """Return the next turn_index for a session (max+1, 0 if empty)."""
+        row = self.db.fetch_one(
+            "SELECT COALESCE(MAX(turn_index), -1) + 1 AS n FROM messages WHERE session_id = %s",
+            (session_id,),
+        )
+        return int(row["n"]) if row else 0
+
+    def message_exists(self, session_id: str, turn_index: int, role: str) -> bool:
+        """Idempotency check for migrations."""
+        row = self.db.fetch_one(
+            "SELECT 1 FROM messages WHERE session_id = %s AND turn_index = %s AND role = %s LIMIT 1",
+            (session_id, turn_index, role),
+        )
+        return row is not None
 
     # research
 

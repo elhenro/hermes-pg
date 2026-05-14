@@ -25,39 +25,74 @@ CREATE INDEX IF NOT EXISTS idx_memories_created_at ON memories (created_at DESC)
 
 -- 2. SESSIONS
 CREATE TABLE IF NOT EXISTS sessions (
-    id          TEXT PRIMARY KEY,
-    title       TEXT,
-    model       TEXT,
-    provider    TEXT,
-    platform    TEXT,
-    turn_count  INT DEFAULT 0,
-    token_in    BIGINT DEFAULT 0,
-    token_out   BIGINT DEFAULT 0,
-    cost        FLOAT DEFAULT 0.0,
-    started_at  TIMESTAMPTZ DEFAULT NOW(),
-    ended_at    TIMESTAMPTZ,
-    tags        TEXT[] DEFAULT '{}'
+    id                  TEXT PRIMARY KEY,
+    title               TEXT,
+    model               TEXT,
+    provider            TEXT,
+    platform            TEXT,
+    source              TEXT,
+    user_id             TEXT,
+    system_prompt       TEXT,
+    model_config        JSONB,
+    parent_session_id   TEXT,
+    end_reason          TEXT,
+    turn_count          INT DEFAULT 0,
+    message_count       INT DEFAULT 0,
+    tool_call_count     INT DEFAULT 0,
+    api_call_count      INT DEFAULT 0,
+    token_in            BIGINT DEFAULT 0,
+    token_out           BIGINT DEFAULT 0,
+    cache_read_tokens   BIGINT DEFAULT 0,
+    cache_write_tokens  BIGINT DEFAULT 0,
+    reasoning_tokens    BIGINT DEFAULT 0,
+    cost                FLOAT DEFAULT 0.0,
+    billing_provider    TEXT,
+    billing_base_url    TEXT,
+    billing_mode        TEXT,
+    estimated_cost_usd  FLOAT,
+    actual_cost_usd     FLOAT,
+    cost_status         TEXT,
+    cost_source         TEXT,
+    pricing_version     TEXT,
+    handoff_state       TEXT,
+    handoff_platform    TEXT,
+    handoff_error       TEXT,
+    started_at          TIMESTAMPTZ DEFAULT NOW(),
+    ended_at            TIMESTAMPTZ,
+    tags                TEXT[] DEFAULT '{}'
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions (started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_tags ON sessions USING GIN (tags);
+CREATE INDEX IF NOT EXISTS idx_sessions_source ON sessions (source);
+CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions (parent_session_id);
 
 -- 3. MESSAGES
 CREATE TABLE IF NOT EXISTS messages (
-    id          BIGSERIAL PRIMARY KEY,
-    session_id  TEXT REFERENCES sessions(id) ON DELETE CASCADE,
-    turn_index  INT NOT NULL,
-    role        TEXT NOT NULL,
-    content     TEXT NOT NULL,
-    embedding   vector(768),
-    tool_name   TEXT,
-    tokens      INT,
-    created_at  TIMESTAMPTZ DEFAULT NOW()
+    id                      BIGSERIAL PRIMARY KEY,
+    session_id              TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+    turn_index              INT NOT NULL,
+    role                    TEXT NOT NULL,
+    content                 TEXT,
+    tool_name               TEXT,
+    tool_call_id            TEXT,
+    tool_calls              JSONB,
+    tokens                  INT,
+    finish_reason           TEXT,
+    reasoning               TEXT,
+    reasoning_content       TEXT,
+    reasoning_details       JSONB,
+    codex_reasoning_items   JSONB,
+    codex_message_items     JSONB,
+    embedding               vector(768),
+    created_at              TIMESTAMPTZ DEFAULT NOW()
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages (session_id, turn_index);
 CREATE INDEX IF NOT EXISTS idx_messages_embedding ON messages
     USING hnsw (embedding vector_cosine_ops);
+CREATE INDEX IF NOT EXISTS idx_messages_role ON messages (role);
+CREATE INDEX IF NOT EXISTS idx_messages_tool ON messages (tool_name) WHERE tool_name IS NOT NULL;
 
 -- 4. RESEARCH
 CREATE TABLE IF NOT EXISTS research (

@@ -12,7 +12,7 @@ from psycopg2.extras import RealDictCursor
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 DDL_STATEMENTS = [
     "CREATE EXTENSION IF NOT EXISTS vector",
@@ -52,8 +52,35 @@ DDL_STATEMENTS = [
         tags        TEXT[] DEFAULT '{}'
     )
     """,
+    # extended cols mirroring hermes core state.db sessions table.
+    # ADD COLUMN IF NOT EXISTS so existing PG installs upgrade in place.
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS source TEXT",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS user_id TEXT",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS system_prompt TEXT",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS model_config JSONB",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS parent_session_id TEXT",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS end_reason TEXT",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS message_count INT DEFAULT 0",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS tool_call_count INT DEFAULT 0",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS api_call_count INT DEFAULT 0",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS cache_read_tokens BIGINT DEFAULT 0",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS cache_write_tokens BIGINT DEFAULT 0",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS reasoning_tokens BIGINT DEFAULT 0",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS billing_provider TEXT",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS billing_base_url TEXT",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS billing_mode TEXT",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS estimated_cost_usd FLOAT",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS actual_cost_usd FLOAT",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS cost_status TEXT",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS cost_source TEXT",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS pricing_version TEXT",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS handoff_state TEXT",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS handoff_platform TEXT",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS handoff_error TEXT",
     "CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions (started_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_sessions_tags ON sessions USING GIN (tags)",
+    "CREATE INDEX IF NOT EXISTS idx_sessions_source ON sessions (source)",
+    "CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions (parent_session_id)",
     """
     CREATE TABLE IF NOT EXISTS messages (
         id          BIGSERIAL PRIMARY KEY,
@@ -67,8 +94,21 @@ DDL_STATEMENTS = [
         created_at  TIMESTAMPTZ DEFAULT NOW()
     )
     """,
+    # extended message cols mirroring state.db. content NOT NULL relaxed
+    # so tool-call rows (where content is null) can land verbatim.
+    "ALTER TABLE messages ALTER COLUMN content DROP NOT NULL",
+    "ALTER TABLE messages ADD COLUMN IF NOT EXISTS tool_call_id TEXT",
+    "ALTER TABLE messages ADD COLUMN IF NOT EXISTS tool_calls JSONB",
+    "ALTER TABLE messages ADD COLUMN IF NOT EXISTS finish_reason TEXT",
+    "ALTER TABLE messages ADD COLUMN IF NOT EXISTS reasoning TEXT",
+    "ALTER TABLE messages ADD COLUMN IF NOT EXISTS reasoning_content TEXT",
+    "ALTER TABLE messages ADD COLUMN IF NOT EXISTS reasoning_details JSONB",
+    "ALTER TABLE messages ADD COLUMN IF NOT EXISTS codex_reasoning_items JSONB",
+    "ALTER TABLE messages ADD COLUMN IF NOT EXISTS codex_message_items JSONB",
     "CREATE INDEX IF NOT EXISTS idx_messages_session ON messages (session_id, turn_index)",
     "CREATE INDEX IF NOT EXISTS idx_messages_embedding ON messages USING hnsw (embedding vector_cosine_ops)",
+    "CREATE INDEX IF NOT EXISTS idx_messages_role ON messages (role)",
+    "CREATE INDEX IF NOT EXISTS idx_messages_tool ON messages (tool_name) WHERE tool_name IS NOT NULL",
     """
     CREATE TABLE IF NOT EXISTS research (
         id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
