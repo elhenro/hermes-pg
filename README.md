@@ -187,4 +187,4 @@ See ["Memory Providers: Ship as a Standalone Plugin"](https://github.com/NousRes
 
 ## License
 
-MIT
+MITNC-1.1 — see [LICENSE](LICENSE).

@@ -4,13 +4,13 @@ version = "0.3.0"
 description = "Postgres+pgvector backend for Hermes Agent — memory provider plugin, plus tooling for future Hermes/PG integrations"
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "LicenseRef-MITNC-1.1"
+license-files = ["LICENSE"]
 authors = [{ name = "Henry Schober" }]
 keywords = ["hermes-agent", "memory", "pgvector", "postgres", "rag", "semantic-search"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Intended Audience :: Developers",
-  "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
