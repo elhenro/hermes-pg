@@ -84,6 +84,7 @@ CREATE TABLE IF NOT EXISTS messages (
     reasoning_details       JSONB,
     codex_reasoning_items   JSONB,
     codex_message_items     JSONB,
+    source_message_id       BIGINT,
     embedding               vector(768),
     created_at              TIMESTAMPTZ DEFAULT NOW()
 );
@@ -93,6 +94,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_embedding ON messages
     USING hnsw (embedding vector_cosine_ops);
 CREATE INDEX IF NOT EXISTS idx_messages_role ON messages (role);
 CREATE INDEX IF NOT EXISTS idx_messages_tool ON messages (tool_name) WHERE tool_name IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_source ON messages (session_id, source_message_id) WHERE source_message_id IS NOT NULL;
 
 -- 4. RESEARCH
 CREATE TABLE IF NOT EXISTS research (
@@ -157,6 +159,7 @@ CREATE TABLE IF NOT EXISTS entity_relations (
 
 CREATE INDEX IF NOT EXISTS idx_relations_source ON entity_relations (source_id);
 CREATE INDEX IF NOT EXISTS idx_relations_target ON entity_relations (target_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_relations_unique ON entity_relations (source_id, target_id, relation_type);
 
 -- 7. METRICS
 CREATE TABLE IF NOT EXISTS metrics (

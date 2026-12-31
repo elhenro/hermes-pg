@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Optional
 
 import psycopg2
 from psycopg2 import pool as pg_pool
@@ -12,7 +11,7 @@ from psycopg2.extras import RealDictCursor
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 DDL_STATEMENTS = [
     "CREATE EXTENSION IF NOT EXISTS vector",
@@ -91,12 +90,14 @@ DDL_STATEMENTS = [
         embedding   vector(768),
         tool_name   TEXT,
         tokens      INT,
+        source_message_id BIGINT,
         created_at  TIMESTAMPTZ DEFAULT NOW()
     )
     """,
     # extended message cols mirroring state.db. content NOT NULL relaxed
     # so tool-call rows (where content is null) can land verbatim.
     "ALTER TABLE messages ALTER COLUMN content DROP NOT NULL",
+    "ALTER TABLE messages ADD COLUMN IF NOT EXISTS source_message_id BIGINT",
     "ALTER TABLE messages ADD COLUMN IF NOT EXISTS tool_call_id TEXT",
     "ALTER TABLE messages ADD COLUMN IF NOT EXISTS tool_calls JSONB",
     "ALTER TABLE messages ADD COLUMN IF NOT EXISTS finish_reason TEXT",
@@ -109,6 +110,7 @@ DDL_STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS idx_messages_embedding ON messages USING hnsw (embedding vector_cosine_ops)",
     "CREATE INDEX IF NOT EXISTS idx_messages_role ON messages (role)",
     "CREATE INDEX IF NOT EXISTS idx_messages_tool ON messages (tool_name) WHERE tool_name IS NOT NULL",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_source ON messages (session_id, source_message_id) WHERE source_message_id IS NOT NULL",
     """
     CREATE TABLE IF NOT EXISTS research (
         id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -167,6 +169,7 @@ DDL_STATEMENTS = [
     """,
     "CREATE INDEX IF NOT EXISTS idx_relations_source ON entity_relations (source_id)",
     "CREATE INDEX IF NOT EXISTS idx_relations_target ON entity_relations (target_id)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_relations_unique ON entity_relations (source_id, target_id, relation_type)",
     """
     CREATE TABLE IF NOT EXISTS metrics (
         id          BIGSERIAL PRIMARY KEY,
@@ -233,7 +236,7 @@ class PgConnection:
 
     def __init__(self, dsn: str):
         self.dsn = dsn
-        self._pool: Optional[pg_pool.ThreadedConnectionPool] = None
+        self._pool: pg_pool.ThreadedConnectionPool | None = None
 
     def connect(self, minconn: int = 1, maxconn: int = 5) -> None:
         self._pool = pg_pool.ThreadedConnectionPool(minconn, maxconn, self.dsn)
@@ -254,7 +257,7 @@ class PgConnection:
             self._pool = None
             logger.info("Disconnected from Postgres")
 
-    def execute(self, query: str, params: tuple = None) -> None:
+    def execute(self, query: str, params: tuple | None = None) -> None:
         conn = self.get_conn()
         try:
             with conn.cursor() as cur:
@@ -263,7 +266,7 @@ class PgConnection:
         finally:
             self.put_conn(conn)
 
-    def fetch_one(self, query: str, params: tuple = None) -> Optional[dict]:
+    def fetch_one(self, query: str, params: tuple | None = None) -> dict | None:
         conn = self.get_conn()
         try:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
@@ -275,7 +278,7 @@ class PgConnection:
         finally:
             self.put_conn(conn)
 
-    def fetch_all(self, query: str, params: tuple = None) -> list:
+    def fetch_all(self, query: str, params: tuple | None = None) -> list:
         conn = self.get_conn()
         try:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
@@ -296,7 +299,7 @@ class PgConnection:
                     with conn.cursor() as cur:
                         cur.execute(stmt)
                     conn.commit()
-                except Exception as e:
+                except psycopg2.Error as e:
                     conn.rollback()
                     logger.warning("DDL skipped: %s — %s", stmt[:80].strip(), e)
             logger.info("Schema ensured (version %d)", SCHEMA_VERSION)

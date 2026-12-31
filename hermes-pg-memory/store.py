@@ -5,15 +5,15 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any
 
-from .schema import PgConnection
 from .embed import Embedder
+from .schema import PgConnection
 
 logger = logging.getLogger(__name__)
 
 
-def _vec_str(embedding: Optional[List[float]]) -> Optional[str]:
+def _vec_str(embedding: list[float] | None) -> str | None:
     if not embedding:
         return None
     return "[" + ",".join(str(v) for v in embedding) + "]"
@@ -37,13 +37,13 @@ class MemoryStore:
     def store_memory(
         self,
         content: str,
-        metadata: Optional[Dict[str, Any]] = None,
+        metadata: dict[str, Any] | None = None,
         trust_score: float = 0.5,
         source: str = "turn",
         session_id: str = "",
         platform: str = "",
         dedup_threshold: float = 0.97,
-    ) -> Optional[str]:
+    ) -> str | None:
         """Insert a memory. If a near-duplicate exists (cosine sim >= threshold
         within the same source), bump its trust + accessed_at and return its id
         instead of inserting. Pass dedup_threshold=0 to disable.
@@ -82,9 +82,9 @@ class MemoryStore:
         query: str,
         limit: int = 5,
         min_trust: float = 0.0,
-        source: Optional[str] = None,
+        source: str | None = None,
         mode: str = "hybrid",
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """Search memories.
 
         mode:
@@ -116,6 +116,7 @@ class MemoryStore:
                     FROM memories m, plainto_tsquery('english', %s) q
                     WHERE to_tsvector('english', m.content) @@ q
                       AND m.trust_score >= %s {src_filter_sql.replace("source", "m.source")}
+                    ORDER BY ts_rank(to_tsvector('english', m.content), q) DESC
                     LIMIT 50
                 ),
                 fused AS (
@@ -143,7 +144,7 @@ class MemoryStore:
                               platform, created_at,
                               1 - (embedding <=> %s::vector) AS similarity
                        FROM memories
-                       WHERE trust_score >= %s AND source = %s
+                       WHERE embedding IS NOT NULL AND trust_score >= %s AND source = %s
                        ORDER BY embedding <=> %s::vector
                        LIMIT %s""",
                     (embedding_str, min_trust, source, embedding_str, limit),
@@ -154,7 +155,7 @@ class MemoryStore:
                               platform, created_at,
                               1 - (embedding <=> %s::vector) AS similarity
                        FROM memories
-                       WHERE trust_score >= %s
+                       WHERE embedding IS NOT NULL AND trust_score >= %s
                        ORDER BY embedding <=> %s::vector
                        LIMIT %s""",
                     (embedding_str, min_trust, embedding_str, limit),
@@ -188,7 +189,7 @@ class MemoryStore:
             _iso(row, "created_at", "accessed_at")
         return rows
 
-    def get_memory(self, memory_id: str) -> Optional[Dict[str, Any]]:
+    def get_memory(self, memory_id: str) -> dict[str, Any] | None:
         row = self.db.fetch_one(
             "UPDATE memories SET accessed_at = NOW() WHERE id = %s RETURNING *",
             (memory_id,),
@@ -220,7 +221,7 @@ class MemoryStore:
         source: str = "",
         user_id: str = "",
         system_prompt: str = "",
-        model_config: Optional[Dict[str, Any]] = None,
+        model_config: dict[str, Any] | None = None,
         parent_session_id: str = "",
         end_reason: str = "",
         message_count: int = 0,
@@ -232,16 +233,16 @@ class MemoryStore:
         billing_provider: str = "",
         billing_base_url: str = "",
         billing_mode: str = "",
-        estimated_cost_usd: Optional[float] = None,
-        actual_cost_usd: Optional[float] = None,
+        estimated_cost_usd: float | None = None,
+        actual_cost_usd: float | None = None,
         cost_status: str = "",
         cost_source: str = "",
         pricing_version: str = "",
         handoff_state: str = "",
         handoff_platform: str = "",
         handoff_error: str = "",
-        started_at: Optional[float] = None,
-        ended_at: Optional[float] = None,
+        started_at: float | None = None,
+        ended_at: float | None = None,
     ) -> None:
         """Upsert session row. Token/cost cols accumulate; metadata is replaced
         when non-empty. Pass `ended=True` or `ended_at` (epoch) to stamp end.
@@ -333,16 +334,16 @@ class MemoryStore:
         tool_name: str = "",
         tokens: int = 0,
         tool_call_id: str = "",
-        tool_calls: Optional[Any] = None,
+        tool_calls: Any | None = None,
         finish_reason: str = "",
         reasoning: str = "",
         reasoning_content: str = "",
-        reasoning_details: Optional[Any] = None,
-        codex_reasoning_items: Optional[Any] = None,
-        codex_message_items: Optional[Any] = None,
-        created_at: Optional[float] = None,
+        reasoning_details: Any | None = None,
+        codex_reasoning_items: Any | None = None,
+        codex_message_items: Any | None = None,
+        created_at: float | None = None,
         embed: bool = True,
-    ) -> Optional[int]:
+    ) -> int | None:
         """Store a single message. Set embed=False to skip Ollama (bulk migration)."""
         embedding_str = _vec_str(self.embedder.embed(content)) if (embed and content) else None
         ca_clause = "to_timestamp(%s)" if created_at is not None else "NOW()"
@@ -402,18 +403,17 @@ class MemoryStore:
         url: str = "",
         title: str = "",
         summary: str = "",
-        tags: Optional[List[str]] = None,
+        tags: list[str] | None = None,
         source: str = "web_search",
         session_id: str = "",
-    ) -> Optional[str]:
+    ) -> str | None:
         embedding_str = _vec_str(self.embedder.embed(content[:4000]))
-        tags_arr = "{" + ",".join(tags or []) + "}"
         result = self.db.fetch_one(
             """INSERT INTO research (query, url, title, content, summary, embedding, tags, source, session_id)
                VALUES (%s, %s, %s, %s, %s, %s::vector, %s, %s, %s)
                RETURNING id""",
             (query, url or None, title or None, content, summary or None,
-             embedding_str, tags_arr, source, session_id or None),
+             embedding_str, list(tags or []), source, session_id or None),
         )
         return str(result["id"]) if result else None
 
@@ -422,7 +422,7 @@ class MemoryStore:
         query: str,
         limit: int = 5,
         mode: str = "hybrid",
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """Hybrid (RRF) by default. mode in {'hybrid','vector','fts'}."""
         if mode not in {"hybrid", "vector", "fts"}:
             mode = "hybrid"
@@ -447,6 +447,10 @@ class MemoryStore:
                     ) AS rk
                     FROM research r, plainto_tsquery('english', %s) q
                     WHERE to_tsvector('english', r.content || ' ' || COALESCE(r.title, '')) @@ q
+                    ORDER BY ts_rank(
+                        to_tsvector('english', r.content || ' ' || COALESCE(r.title, '')),
+                        q
+                    ) DESC
                     LIMIT 50
                 ),
                 fused AS (
@@ -467,6 +471,7 @@ class MemoryStore:
                 """SELECT id, query, url, title, content, summary, tags, source,
                           created_at, 1 - (embedding <=> %s::vector) AS similarity
                    FROM research
+                   WHERE embedding IS NOT NULL
                    ORDER BY embedding <=> %s::vector
                    LIMIT %s""",
                 (embedding_str, embedding_str, limit),
@@ -494,7 +499,7 @@ class MemoryStore:
         name: str,
         type_: str = "",
         description: str = "",
-        metadata: Optional[Dict[str, Any]] = None,
+        metadata: dict[str, Any] | None = None,
     ) -> str:
         embed_input = f"{name}: {description}" if description else name
         embedding_str = _vec_str(self.embedder.embed(embed_input))
@@ -517,7 +522,7 @@ class MemoryStore:
         self,
         name: str,
         min_sim: float = 0.4,
-    ) -> Optional[Dict[str, Any]]:
+    ) -> dict[str, Any] | None:
         """Fuzzy-match entity by trigram similarity. Returns {name, sim} or None.
 
         Exact match wins (sim=1.0). Otherwise pg_trgm `similarity()` over name.
@@ -534,10 +539,10 @@ class MemoryStore:
         row = self.db.fetch_one(
             """SELECT id, name, type, similarity(name, %s) AS sim
                FROM entities
-               WHERE name %% %s
+               WHERE similarity(name, %s) >= %s
                ORDER BY sim DESC
                LIMIT 1""",
-            (name, name),
+            (name, name, min_sim),
         )
         if not row or row["sim"] < min_sim:
             return None
@@ -551,7 +556,7 @@ class MemoryStore:
         relation_type: str,
         strength: float = 1.0,
         fuzzy: bool = True,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Create a relation. If `fuzzy` and a name doesn't match exactly,
         falls back to trigram resolution. Returns the resolved names + a
         flag for whether either side was fuzzy-matched.
@@ -576,7 +581,7 @@ class MemoryStore:
         return {"source": s_name, "target": t_name, "relation": relation_type,
                 "source_fuzzy": s_fuzzy, "target_fuzzy": t_fuzzy}
 
-    def search_entities(self, query: str, limit: int = 5) -> List[Dict[str, Any]]:
+    def search_entities(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
         embedding = self.embedder.embed(query)
         if embedding:
             embedding_str = _vec_str(embedding)
@@ -584,6 +589,7 @@ class MemoryStore:
                 """SELECT id, name, type, description, metadata, updated_at,
                           1 - (embedding <=> %s::vector) AS similarity
                    FROM entities
+                   WHERE embedding IS NOT NULL
                    ORDER BY embedding <=> %s::vector
                    LIMIT %s""",
                 (embedding_str, embedding_str, limit),
@@ -629,7 +635,7 @@ class MemoryStore:
         metric: str = "tokens_in",
         group_by: str = "model",
         limit: int = 10,
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         allowed_metrics = {"tokens_in", "tokens_out", "cost", "tool_calls", "latency_ms"}
         allowed_groups = {"model", "provider", "session_id", "DATE(created_at)"}
         if metric not in allowed_metrics:
@@ -642,7 +648,7 @@ class MemoryStore:
             (limit,),
         )
 
-    def metrics_summary(self, hours: int = 24) -> Dict[str, Any]:
+    def metrics_summary(self, hours: int = 24) -> dict[str, Any]:
         """Dashboard rollup: totals + latency percentiles + per-model breakdown."""
         hours = max(1, int(hours))
         totals = self.db.fetch_one(
@@ -677,7 +683,7 @@ class MemoryStore:
         metric: str = "tokens_in",
         bucket: str = "hour",
         hours: int = 24,
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """Bucketed time-series for charting. bucket: 'hour' or 'day'."""
         allowed_metrics = {"tokens_in", "tokens_out", "cost", "tool_calls", "latency_ms", "turns"}
         allowed_buckets = {"hour", "day"}
@@ -707,10 +713,10 @@ class MemoryStore:
         limit: int = 20,
         tag: str = "",
         since_hours: int = 0,
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """Browse research archive without semantic search (recent-first)."""
         where = []
-        params: List[Any] = []
+        params: list[Any] = []
         if tag:
             where.append("%s = ANY(tags)")
             params.append(tag)
@@ -758,10 +764,10 @@ class MemoryStore:
         status: str = "",
         since_hours: int = 0,
         limit: int = 20,
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """Read cron job history. Filter by job_id/status/time window."""
         where = []
-        params: List[Any] = []
+        params: list[Any] = []
         if job_id:
             where.append("job_id = %s")
             params.append(job_id)
@@ -786,7 +792,7 @@ class MemoryStore:
             _iso(r, "created_at")
         return rows
 
-    def cron_summary(self, hours: int = 24) -> Dict[str, Any]:
+    def cron_summary(self, hours: int = 24) -> dict[str, Any]:
         """Per-job rollup: success/fail counts, avg duration, last run."""
         hours = max(1, int(hours))
         per_job = self.db.fetch_all(
@@ -828,20 +834,20 @@ class MemoryStore:
             (key, val_json, confidence, source or None),
         )
 
-    def get_preference(self, key: str) -> Optional[Any]:
+    def get_preference(self, key: str) -> Any | None:
         row = self.db.fetch_one("SELECT value FROM preferences WHERE key = %s", (key,))
         return row["value"] if row else None
 
     # unified
 
-    def unified_search(self, query: str, limit_per_source: int = 3) -> Dict[str, List[Dict]]:
+    def unified_search(self, query: str, limit_per_source: int = 3) -> dict[str, list[dict]]:
         return {
             "memories": self.search_memories(query, limit=limit_per_source),
             "research": self.search_research(query, limit=limit_per_source),
             "entities": self.search_entities(query, limit=limit_per_source),
         }
 
-    def get_stats(self) -> Dict[str, Any]:
+    def get_stats(self) -> dict[str, Any]:
         counts = self.db.fetch_all(
             """SELECT 'memories' AS tbl, COUNT(*) AS n FROM memories
                UNION ALL SELECT 'messages', COUNT(*) FROM messages

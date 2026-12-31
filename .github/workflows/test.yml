@@ -30,10 +30,10 @@ jobs:
           - 11434:11434
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
@@ -64,11 +64,13 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
-      - name: Install ruff
-        run: pip install ruff
+      - name: Install ruff and pip-audit
+        run: pip install ruff==0.17.8 pip-audit
       - name: Ruff check
         run: ruff check hermes-pg-memory tests infra
+      - name: Dependency audit
+        run: pip-audit -r hermes-pg-memory/requirements.txt

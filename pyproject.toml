@@ -17,14 +17,20 @@ classifiers = [
   "Topic :: Software Development :: Libraries",
 ]
 dependencies = [
-  "psycopg2-binary>=2.9.9",
-  "requests>=2.31.0",
+  "psycopg2-binary>=2.9.13",
+  "requests>=2.34.2",
 ]
 
 [project.optional-dependencies]
 dev = [
   "pytest>=7.0",
+  "ruff==0.17.8",
+  "pip-audit",
 ]
+
+[tool.ruff.lint.per-file-ignores]
+# Hyphenated dir name is required by Hermes Agent's plugin loader.
+"hermes-pg-memory/__init__.py" = ["N999"]
 
 [project.urls]
 Homepage = "https://github.com/elhenro/hermes-pg"

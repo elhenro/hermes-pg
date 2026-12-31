@@ -23,11 +23,10 @@ import os
 import sqlite3
 import sys
 import time
-from pathlib import Path
-from typing import Any, Dict, Iterable, Optional
+from typing import Any
 
 import psycopg2
-from psycopg2.extras import RealDictCursor, execute_batch
+from psycopg2.extras import execute_batch
 
 DEFAULT_DB = os.path.expanduser("~/.hermes/state.db")
 DEFAULT_DSN = os.environ.get(
@@ -53,7 +52,7 @@ MESSAGE_COLS = [
 ]
 
 
-def _maybe_json(value: Any) -> Optional[str]:
+def _maybe_json(value: Any) -> str | None:
     """SQLite stores JSON as TEXT. Return string-as-is for JSONB column."""
     if value is None or value == "":
         return None
@@ -82,7 +81,7 @@ def _ensure_session_id(pg_cur, session_id: str) -> None:
     )
 
 
-def migrate_sessions(sq_cur, pg_cur, limit: Optional[int]) -> int:
+def migrate_sessions(sq_cur, pg_cur, limit: int | None) -> int:
     sql = "SELECT * FROM sessions ORDER BY started_at ASC"
     if limit:
         sql += f" LIMIT {int(limit)}"
@@ -161,7 +160,7 @@ def migrate_sessions(sq_cur, pg_cur, limit: Optional[int]) -> int:
     return count
 
 
-def migrate_messages(sq_cur, pg_cur, limit: Optional[int], with_embeddings: bool) -> int:
+def migrate_messages(sq_cur, pg_cur, limit: int | None, with_embeddings: bool) -> int:
     """Stream messages in batches; group by session for turn_index assignment."""
     if with_embeddings:
         # not implemented — would require Ollama. Falls back to no-embed.
@@ -173,13 +172,15 @@ def migrate_messages(sq_cur, pg_cur, limit: Optional[int], with_embeddings: bool
     sq_cur.execute(sql)
 
     # build a turn_index per session as we go (SQLite has no explicit one)
-    per_session_idx: Dict[str, int] = {}
+    per_session_idx: dict[str, int] = {}
     batch = []
     total = 0
     rows = sq_cur.fetchall()
     sids = {r["session_id"] for r in rows if r["session_id"]}
+    seen_source_ids: set[tuple[str, int]] = set()
 
-    # seed per_session_idx with existing PG max(turn_index)
+    # seed per_session_idx with existing PG max(turn_index) and skip
+    # messages already migrated (keyed by SQLite row id)
     if sids:
         pg_cur.execute(
             "SELECT session_id, MAX(turn_index) AS mx FROM messages "
@@ -189,6 +190,13 @@ def migrate_messages(sq_cur, pg_cur, limit: Optional[int], with_embeddings: bool
         for s, mx in pg_cur.fetchall():
             per_session_idx[s] = (int(mx) + 1) if mx is not None else 0
 
+        pg_cur.execute(
+            "SELECT session_id, source_message_id FROM messages "
+            "WHERE session_id = ANY(%s) AND source_message_id IS NOT NULL",
+            (list(sids),),
+        )
+        seen_source_ids = {(s, int(smid)) for s, smid in pg_cur.fetchall()}
+
         # ensure session FK targets exist
         for s in sids:
             _ensure_session_id(pg_cur, s)
@@ -197,6 +205,10 @@ def migrate_messages(sq_cur, pg_cur, limit: Optional[int], with_embeddings: bool
         d = dict(r)
         sid = d.get("session_id")
         if not sid:
+            continue
+        src_id = d.get("id")
+        source_id = int(src_id) if src_id is not None else None
+        if source_id is not None and (sid, source_id) in seen_source_ids:
             continue
         ti = per_session_idx.get(sid, 0)
         per_session_idx[sid] = ti + 1
@@ -209,6 +221,7 @@ def migrate_messages(sq_cur, pg_cur, limit: Optional[int], with_embeddings: bool
                 None,  # embedding — skipped in bulk
                 d.get("tool_name") or None,
                 int(d["token_count"]) if d.get("token_count") is not None else None,
+                source_id,
                 d.get("tool_call_id") or None,
                 _maybe_json(d.get("tool_calls")),
                 d.get("finish_reason") or None,
@@ -220,6 +233,8 @@ def migrate_messages(sq_cur, pg_cur, limit: Optional[int], with_embeddings: bool
                 d.get("timestamp"),
             )
         )
+        if source_id is not None:
+            seen_source_ids.add((sid, source_id))
         total += 1
 
     if not batch:
@@ -228,15 +243,16 @@ def migrate_messages(sq_cur, pg_cur, limit: Optional[int], with_embeddings: bool
     sql_insert = """
         INSERT INTO messages (
             session_id, turn_index, role, content, embedding, tool_name,
-            tokens, tool_call_id, tool_calls, finish_reason, reasoning,
-            reasoning_content, reasoning_details, codex_reasoning_items,
-            codex_message_items, created_at
+            tokens, source_message_id, tool_call_id, tool_calls, finish_reason,
+            reasoning, reasoning_content, reasoning_details,
+            codex_reasoning_items, codex_message_items, created_at
         ) VALUES (
             %s, %s, %s, %s, %s::vector, %s,
-            %s, %s, %s::jsonb, %s, %s,
-            %s, %s::jsonb, %s::jsonb,
-            %s::jsonb, to_timestamp(%s)
+            %s, %s, %s, %s::jsonb, %s,
+            %s, %s, %s::jsonb,
+            %s::jsonb, %s::jsonb, to_timestamp(%s)
         )
+        ON CONFLICT DO NOTHING
     """
     execute_batch(pg_cur, sql_insert, batch, page_size=500)
     return total

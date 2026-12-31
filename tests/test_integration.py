@@ -23,19 +23,7 @@ DSN = os.environ.get(
 )
 
 
-def _load_module(name: str):
-    spec = importlib.util.spec_from_file_location(
-        f"_hpgm_{name}", str(PLUGIN_DIR / f"{name}.py")
-    )
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
 def _bootstrap():
-    schema_mod = _load_module("schema")
-
     # store.py uses `from .schema import PgConnection` — wire that up
     pkg_name = "_hpgm_pkg"
     if pkg_name not in sys.modules:
@@ -57,6 +45,45 @@ def _bootstrap():
         sys.modules[f"{pkg_name}.embed"].Embedder,
         sys.modules[f"{pkg_name}.store"].MemoryStore,
     )
+
+
+def _load_provider():
+    """Load the plugin package __init__ with Hermes runtime modules stubbed."""
+    import json
+    import types
+
+    if "agent" not in sys.modules:
+        agent = types.ModuleType("agent")
+        agent.__path__ = []
+        sys.modules["agent"] = agent
+    if "agent.memory_provider" not in sys.modules:
+        mp = types.ModuleType("agent.memory_provider")
+
+        class MemoryProvider:
+            pass
+
+        mp.MemoryProvider = MemoryProvider
+        sys.modules["agent.memory_provider"] = mp
+    if "tools" not in sys.modules:
+        tools = types.ModuleType("tools")
+        tools.__path__ = []
+        sys.modules["tools"] = tools
+    if "tools.registry" not in sys.modules:
+        reg = types.ModuleType("tools.registry")
+        reg.tool_error = lambda msg: json.dumps({"error": str(msg)})
+        sys.modules["tools.registry"] = reg
+
+    pkg_name = "_hpgm_provider_pkg"
+    if pkg_name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            pkg_name,
+            str(PLUGIN_DIR / "__init__.py"),
+            submodule_search_locations=[str(PLUGIN_DIR)],
+        )
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[pkg_name] = mod
+        spec.loader.exec_module(mod)
+    return sys.modules[pkg_name]
 
 
 def _new_store(PgConnection, Embedder, MemoryStore):
@@ -142,6 +169,18 @@ def test_entity(PgConnection, Embedder, MemoryStore):
         store.relate_entities(
             "Hermes Agent (test)", "PostgreSQL (test)", "uses"
         )
+        store.relate_entities(
+            "Hermes Agent (test)", "PostgreSQL (test)", "uses"
+        )
+        rel_count = db.fetch_one(
+            """SELECT COUNT(*) AS n
+               FROM entity_relations r
+               JOIN entities s ON s.id = r.source_id
+               JOIN entities t ON t.id = r.target_id
+               WHERE s.name = %s AND t.name = %s AND r.relation_type = %s""",
+            ("Hermes Agent (test)", "PostgreSQL (test)", "uses"),
+        )
+        assert rel_count["n"] == 1, f"duplicate relation rows: {rel_count}"
         results = store.search_entities("Hermes", limit=5)
         assert len(results) >= 1
         print(f"ok  entity ({len(results)} results)")
@@ -202,10 +241,12 @@ def test_research_archive(PgConnection, Embedder, MemoryStore):
     try:
         store.store_research(
             query="archive test", content="archive content one",
-            tags=["archive-test"], source="test",
+            tags=["archive-test", "has,comma", 'quo"te'], source="test",
         )
         recent = store.list_research(limit=5, tag="archive-test")
         assert any(r["query"] == "archive test" for r in recent)
+        comma_recent = store.list_research(limit=5, tag="has,comma")
+        assert any(r["query"] == "archive test" for r in comma_recent)
         recent_24h = store.list_research(limit=5, since_hours=24)
         assert isinstance(recent_24h, list)
         print(f"ok  research archive ({len(recent)} tagged)")
@@ -273,6 +314,10 @@ def test_entity_fuzzy_resolve(PgConnection, Embedder, MemoryStore):
         assert fuzzy is not None, "trigram failed on case variant"
         miss = store.resolve_entity("zzzzz-not-an-entity", min_sim=0.5)
         assert miss is None
+        # min_sim below pg_trgm's default 0.3 must still match
+        store.upsert_entity("zztestqqqq", "test", "low similarity fixture")
+        low = store.resolve_entity("zztestwwww", min_sim=0.2)
+        assert low is not None and low["name"] == "zztestqqqq", low
         # auto-resolve in relate
         store.upsert_entity("pgvector", "tool", "Vector extension")
         rel = store.relate_entities("Postgres", "pgvector", "extended_by")
@@ -403,7 +448,7 @@ def test_transcript_mirror(PgConnection, Embedder, MemoryStore):
         assert store.message_exists(sid, 0, "user")
         assert not store.message_exists(sid, 99, "user")
 
-        print(f"ok  transcript mirror (4 msgs, tool_calls + reasoning roundtrip)")
+        print("ok  transcript mirror (4 msgs, tool_calls + reasoning roundtrip)")
     finally:
         db.close()
 
@@ -414,7 +459,7 @@ def test_migrate_state_db(PgConnection, Embedder, MemoryStore):
     import subprocess
     import tempfile
 
-    db, store = _new_store(PgConnection, Embedder, MemoryStore)
+    db, _store = _new_store(PgConnection, Embedder, MemoryStore)
     try:
         with tempfile.TemporaryDirectory() as td:
             fixture = Path(td) / "state.db"
@@ -464,7 +509,7 @@ def test_migrate_state_db(PgConnection, Embedder, MemoryStore):
             script = REPO_ROOT / "infra" / "migrate_state_db.py"
             result = subprocess.run(
                 [sys.executable, str(script), "--db", str(fixture), "--dsn", DSN],
-                capture_output=True, text=True, timeout=30,
+                capture_output=True, text=True, timeout=30, check=False,
             )
             assert result.returncode == 0, f"stderr: {result.stderr}\nstdout: {result.stdout}"
 
@@ -483,20 +528,80 @@ def test_migrate_state_db(PgConnection, Embedder, MemoryStore):
             assert msgs[1]["role"] == "assistant"
             assert msgs[1]["content"] == "yo"
 
-            # re-run -> idempotent on sessions, messages dedup not enforced by
-            # the script (would need unique constraint); validates session ON CONFLICT
+            # re-run -> idempotent on sessions and messages
             result2 = subprocess.run(
                 [sys.executable, str(script), "--db", str(fixture), "--dsn", DSN],
-                capture_output=True, text=True, timeout=30,
+                capture_output=True, text=True, timeout=30, check=False,
             )
             assert result2.returncode == 0
             after = db.fetch_one(
                 "SELECT COUNT(*) AS n FROM sessions WHERE id = %s", (sid,))
             assert after["n"] == 1, "session should not duplicate"
+            after_msgs = db.fetch_one(
+                "SELECT COUNT(*) AS n FROM messages WHERE session_id = %s", (sid,))
+            assert after_msgs["n"] == 3, f"messages duplicated on rerun: {after_msgs}"
 
-            print(f"ok  migrate_state_db (1 session, 3 messages migrated)")
+            # new source messages still migrate incrementally
+            sq = sqlite3.connect(str(fixture))
+            sq.execute(
+                "INSERT INTO messages (session_id, role, content, timestamp) "
+                "VALUES (?, ?, ?, ?)",
+                (sid, "assistant", "later", time.time() + 10),
+            )
+            sq.commit()
+            sq.close()
+            result3 = subprocess.run(
+                [sys.executable, str(script), "--db", str(fixture), "--dsn", DSN],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            assert result3.returncode == 0, result3.stderr
+            after_msgs2 = db.fetch_one(
+                "SELECT COUNT(*) AS n FROM messages WHERE session_id = %s", (sid,))
+            assert after_msgs2["n"] == 4, f"incremental migrate failed: {after_msgs2}"
+
+            print("ok  migrate_state_db (1 session, 3 messages migrated + 1 incremental)")
     finally:
         db.close()
+
+
+def test_provider_on_session_end(PgConnection, Embedder, MemoryStore):
+    """on_session_end must dump full transcript without duplicating sync_turn rows."""
+    provider_mod = _load_provider()
+    sid = f"test-provider-hook-{int(time.time() * 1000)}"
+    provider = provider_mod.HermesPgMemoryProvider({"dsn": DSN})
+    try:
+        provider.initialize(sid)
+        store = provider._store
+        provider.sync_turn("hi", "yo")
+
+        messages = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "yo"},
+            {"role": "tool", "content": "out", "tool_name": "bash"},
+        ]
+        provider.on_session_end(messages)
+        rows = store.db.fetch_all(
+            "SELECT turn_index, role, content FROM messages "
+            "WHERE session_id = %s ORDER BY turn_index",
+            (sid,),
+        )
+        pairs = [(r["role"], r["content"]) for r in rows]
+        assert pairs.count(("user", "hi")) == 1, pairs
+        assert pairs.count(("assistant", "yo")) == 1, pairs
+        assert ("system", "sys") in pairs
+        assert ("tool", "out") in pairs
+        assert len(rows) == 4, rows
+
+        provider.on_session_end(messages)
+        rows2 = store.db.fetch_all(
+            "SELECT turn_index, role, content FROM messages WHERE session_id = %s",
+            (sid,),
+        )
+        assert len(rows2) == 4, f"on_session_end not idempotent: {rows2}"
+        print("ok  provider on_session_end (dedup + transcript fill)")
+    finally:
+        provider.shutdown()
 
 
 if __name__ == "__main__":
@@ -519,5 +624,6 @@ if __name__ == "__main__":
     test_cron_tracking(PgConn, Emb, Store)
     test_transcript_mirror(PgConn, Emb, Store)
     test_migrate_state_db(PgConn, Emb, Store)
+    test_provider_on_session_end(PgConn, Emb, Store)
     print()
     print("all tests passed")

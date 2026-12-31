@@ -30,15 +30,19 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
+import subprocess
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any
 
+import psycopg2
+import requests
 from agent.memory_provider import MemoryProvider
 from tools.registry import tool_error
 
+from .embed import Embedder
 from .schema import PgConnection
 from .store import MemoryStore
-from .embed import Embedder
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +83,7 @@ def _load_config() -> dict:
     """Env vars take precedence over $HERMES_HOME/hermes-pg-memory.json."""
     from hermes_constants import get_hermes_home
 
-    config: Dict[str, Any] = {
+    config: dict[str, Any] = {
         "dsn": DEFAULT_DSN,
         "embedding_model": DEFAULT_MODEL,
         "ollama_base_url": DEFAULT_OLLAMA,
@@ -92,7 +96,7 @@ def _load_config() -> dict:
         try:
             file_cfg = json.loads(config_path.read_text(encoding="utf-8"))
             config.update({k: v for k, v in file_cfg.items() if v not in (None, "")})
-        except Exception as e:
+        except (OSError, ValueError, AttributeError, TypeError) as e:
             logger.warning("Failed to load %s: %s", config_path, e)
 
     # env vars override file
@@ -411,7 +415,7 @@ TOOL_CRON_SUMMARY = {
 class HermesPgMemoryProvider(MemoryProvider):
     """Postgres-backed memory with pgvector semantic search."""
 
-    def __init__(self, config: Optional[dict] = None):
+    def __init__(self, config: dict | None = None):
         cfg = config or _load_config()
         self._config = cfg
         self._dsn = cfg.get("dsn", DEFAULT_DSN)
@@ -422,9 +426,9 @@ class HermesPgMemoryProvider(MemoryProvider):
             cfg.get("compose_file", DEFAULT_COMPOSE_FILE) or ""
         )
 
-        self._db: Optional[PgConnection] = None
-        self._embedder: Optional[Embedder] = None
-        self._store: Optional[MemoryStore] = None
+        self._db: PgConnection | None = None
+        self._embedder: Embedder | None = None
+        self._store: MemoryStore | None = None
         self._current_session_id: str = ""
 
     @property
@@ -435,13 +439,11 @@ class HermesPgMemoryProvider(MemoryProvider):
 
     def _try_connect(self, timeout: int = 3) -> bool:
         try:
-            import psycopg2
-            import requests
             conn = psycopg2.connect(self._dsn, connect_timeout=timeout)
             conn.close()
             resp = requests.get(f"{self._ollama_url}/api/tags", timeout=5)
             return resp.status_code == 200
-        except Exception:
+        except (psycopg2.Error, requests.RequestException, OSError):
             return False
 
     def is_available(self) -> bool:
@@ -455,9 +457,6 @@ class HermesPgMemoryProvider(MemoryProvider):
             return False
 
         try:
-            import shutil
-            import subprocess
-
             docker_bin = shutil.which("docker") or (
                 "/Applications/Docker.app/Contents/Resources/bin/docker"
                 if os.path.exists("/Applications/Docker.app/Contents/Resources/bin/docker")
@@ -468,7 +467,7 @@ class HermesPgMemoryProvider(MemoryProvider):
                 return False
 
             info = subprocess.run(
-                [docker_bin, "info"], capture_output=True, timeout=5,
+                [docker_bin, "info"], capture_output=True, timeout=5, check=False,
             )
             if info.returncode != 0:
                 logger.debug("docker daemon not running")
@@ -477,10 +476,13 @@ class HermesPgMemoryProvider(MemoryProvider):
             logger.info("PG unreachable — attempting Docker auto-start")
             result = subprocess.run(
                 [docker_bin, "compose", "-f", self._compose_file, "up", "-d"],
-                capture_output=True, timeout=30,
+                capture_output=True, timeout=30, check=False,
             )
             if result.returncode != 0:
-                logger.debug("docker compose up failed: %s", result.stderr.decode()[:200])
+                logger.debug(
+                    "docker compose up failed: %s",
+                    result.stderr.decode(errors="replace")[:200],
+                )
                 return False
 
             for _ in range(10):
@@ -491,7 +493,7 @@ class HermesPgMemoryProvider(MemoryProvider):
 
             logger.debug("PG container started but not accepting connections within 20s")
             return False
-        except Exception as e:
+        except (OSError, subprocess.SubprocessError) as e:
             logger.debug("Docker auto-start failed: %s", e)
             return False
 
@@ -531,7 +533,7 @@ class HermesPgMemoryProvider(MemoryProvider):
                     session_id=self._current_session_id,
                     platform=platform,
                 )
-            except Exception as e:
+            except psycopg2.Error as e:
                 logger.debug("session upsert at init failed: %s", e)
 
         logger.info("PG memory provider initialized for session %s", session_id)
@@ -576,7 +578,7 @@ class HermesPgMemoryProvider(MemoryProvider):
                 "LIMIT %s",
                 (list(self.PRELUDE_SOURCES), min_trust, limit),
             )
-        except Exception as e:
+        except psycopg2.Error as e:
             logger.debug("prelude fetch failed: %s", e)
             return ""
 
@@ -619,7 +621,7 @@ class HermesPgMemoryProvider(MemoryProvider):
                 for e in results["entities"]:
                     parts.append(f"- {e['name']} ({e.get('type') or ''})")
             return "\n".join(parts) if parts else ""
-        except Exception as e:
+        except (psycopg2.Error, TypeError, ValueError, KeyError) as e:
             logger.warning("Prefetch failed: %s", e)
             return ""
 
@@ -660,10 +662,10 @@ class HermesPgMemoryProvider(MemoryProvider):
                 session_id=sid, turn_index=ti + 1, role="assistant",
                 content=assistant_content,
             )
-        except Exception as e:
+        except (psycopg2.Error, TypeError, ValueError) as e:
             logger.warning("sync_turn failed: %s", e)
 
-    def get_tool_schemas(self) -> List[Dict[str, Any]]:
+    def get_tool_schemas(self) -> list[dict[str, Any]]:
         return [
             TOOL_MEMORY_STORE,
             TOOL_MEMORY_SEARCH,
@@ -683,7 +685,7 @@ class HermesPgMemoryProvider(MemoryProvider):
             TOOL_PG_STATS,
         ]
 
-    def handle_tool_call(self, tool_name: str, args: Dict[str, Any], **kwargs) -> str:
+    def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs) -> str:
         if not self._store:
             return tool_error("PG memory provider not initialized")
         try:
@@ -691,7 +693,7 @@ class HermesPgMemoryProvider(MemoryProvider):
             return json.dumps(result, default=str)
         except KeyError as e:
             return tool_error(f"Missing required arg: {e}")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.error("Tool call '%s' failed: %s", tool_name, e)
             return tool_error(f"PG memory error: {e}")
 
@@ -788,7 +790,7 @@ class HermesPgMemoryProvider(MemoryProvider):
             raise ValueError(f"Unknown tool: {tool_name}")
         return handler()
 
-    def on_session_end(self, messages: List[Dict[str, Any]]) -> None:
+    def on_session_end(self, messages: list[dict[str, Any]]) -> None:
         if not self._store or not self._current_session_id:
             return
         sid = self._current_session_id
@@ -807,36 +809,48 @@ class HermesPgMemoryProvider(MemoryProvider):
                    WHERE id = %s""",
                 (turn_count, message_count, tool_call_count, sid),
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.warning("on_session_end stats update failed: %s", e)
 
         # full transcript dump — fills gaps sync_turn missed (tool calls,
-        # tool results, system messages). Idempotent via (session_id,
-        # turn_index, role) probe.
+        # tool results, system messages). sync_turn already wrote the
+        # user/assistant turns, so match those by (role, content) multiset
+        # to avoid duplicating them; explicit turn_index rows still probe
+        # (session_id, turn_index, role).
         try:
             existing = self._store.db.fetch_all(
-                "SELECT turn_index, role FROM messages WHERE session_id = %s",
+                "SELECT turn_index, role, content FROM messages WHERE session_id = %s",
                 (sid,),
             )
             seen = {(int(r["turn_index"]), r["role"]) for r in existing}
+            have: dict[tuple[str, str], int] = {}
+            for r in existing:
+                key = (r["role"], r["content"] or "")
+                have[key] = have.get(key, 0) + 1
             next_idx = max((t for t, _ in seen), default=-1) + 1
             for m in messages:
                 role = m.get("role") or "unknown"
-                content = m.get("content") or ""
+                raw_content = m.get("content")
+                content = "" if raw_content is None else str(raw_content)
                 tool_name = m.get("tool_name") or m.get("name") or ""
-                # try to keep ordering stable: prefer explicit turn_index,
-                # else append.
                 ti = m.get("turn_index")
+                if ti is not None and (int(ti), role) in seen:
+                    continue
+                key = (role, content)
                 if ti is None:
+                    if have.get(key, 0) > 0:
+                        have[key] -= 1
+                        continue
                     ti = next_idx
                     next_idx += 1
-                if (int(ti), role) in seen:
-                    continue
+                else:
+                    ti = int(ti)
+                    next_idx = max(next_idx, ti + 1)
                 self._store.store_message(
                     session_id=sid,
                     turn_index=int(ti),
                     role=role,
-                    content=str(content) if content is not None else "",
+                    content=content,
                     tool_name=str(tool_name) if tool_name else "",
                     tool_call_id=str(m.get("tool_call_id") or ""),
                     tool_calls=m.get("tool_calls"),
@@ -850,7 +864,7 @@ class HermesPgMemoryProvider(MemoryProvider):
                     embed=False,  # bulk; skip Ollama per-row
                 )
                 seen.add((int(ti), role))
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.warning("on_session_end transcript dump failed: %s", e)
 
     def on_memory_write(
@@ -858,7 +872,7 @@ class HermesPgMemoryProvider(MemoryProvider):
         action: str,
         target: str,
         content: str,
-        metadata: Optional[Dict[str, Any]] = None,
+        metadata: dict[str, Any] | None = None,
     ) -> None:
         if not self._store or action != "add":
             return
@@ -871,7 +885,7 @@ class HermesPgMemoryProvider(MemoryProvider):
                 source="memory_write",
                 session_id=sid or "",
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.debug("on_memory_write mirror failed: %s", e)
 
     def on_delegation(self, task: str, result: str, **kwargs) -> None:
@@ -885,19 +899,19 @@ class HermesPgMemoryProvider(MemoryProvider):
                 metadata={"subagent": True},
                 session_id=self._current_session_id,
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.debug("on_delegation store failed: %s", e)
 
     def shutdown(self) -> None:
         if self._db:
             try:
                 self._db.close()
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 logger.debug("shutdown close failed: %s", e)
 
     # config schema (for `hermes memory setup`)
 
-    def get_config_schema(self) -> List[Dict[str, Any]]:
+    def get_config_schema(self) -> list[dict[str, Any]]:
         return [
             {
                 "key": "dsn",
@@ -931,7 +945,7 @@ class HermesPgMemoryProvider(MemoryProvider):
             },
         ]
 
-    def save_config(self, values: Dict[str, Any], hermes_home: str) -> None:
+    def save_config(self, values: dict[str, Any], hermes_home: str) -> None:
         """Write non-secret config to $HERMES_HOME/hermes-pg-memory.json."""
         from pathlib import Path
         config_path = Path(hermes_home) / "hermes-pg-memory.json"

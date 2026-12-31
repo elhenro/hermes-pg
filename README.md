@@ -140,7 +140,8 @@ python tests/test_integration.py
 Requires PG + Ollama running. Tests connection, embedder, memory CRUD,
 research, entities, unified search, metrics dashboards, research archive,
 hybrid search, semantic dedup, fuzzy entity resolve, embedding cache,
-cron tracking. All 13 should pass.
+cron tracking, transcript mirror, state.db migration, and the
+`on_session_end` hook. All should pass.
 
 ## Session-start prelude
 

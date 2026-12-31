@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from typing import List, Optional
 
 import requests
 
@@ -15,7 +14,7 @@ DEFAULT_BASE_URL = "http://localhost:11434"
 DEFAULT_DIMS = 768
 
 
-def _parse_vec(raw) -> Optional[List[float]]:
+def _parse_vec(raw) -> list[float] | None:
     """Parse pgvector return value (str like '[0.1,0.2,...]' or list)."""
     if raw is None:
         return None
@@ -29,7 +28,7 @@ def _parse_vec(raw) -> Optional[List[float]]:
     return [float(x) for x in s.split(",")]
 
 
-def _vec_to_str(vec: List[float]) -> str:
+def _vec_to_str(vec: list[float]) -> str:
     return "[" + ",".join(repr(float(v)) for v in vec) + "]"
 
 
@@ -62,7 +61,7 @@ class Embedder:
         """Wire cache after construction (provider connects db after Embedder init)."""
         self.db = db
 
-    def _cache_get(self, text: str) -> Optional[List[float]]:
+    def _cache_get(self, text: str) -> list[float] | None:
         if not self.db:
             return None
         try:
@@ -72,11 +71,11 @@ class Embedder:
                 (h, self.model),
             )
             return _parse_vec(row["embedding"]) if row else None
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - cache must never break embed
             logger.debug("embedding cache read failed: %s", e)
             return None
 
-    def _cache_put(self, text: str, vec: List[float]) -> None:
+    def _cache_put(self, text: str, vec: list[float]) -> None:
         if not self.db or not vec:
             return
         try:
@@ -87,10 +86,10 @@ class Embedder:
                    ON CONFLICT (content_hash, model) DO NOTHING""",
                 (h, self.model, _vec_to_str(vec)),
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - cache must never break embed
             logger.debug("embedding cache write failed: %s", e)
 
-    def embed(self, text: str) -> Optional[List[float]]:
+    def embed(self, text: str) -> list[float] | None:
         cached = self._cache_get(text)
         if cached is not None:
             self.cache_hits += 1
@@ -114,19 +113,19 @@ class Embedder:
                 resp.raise_for_status()
                 embeddings = resp.json().get("embeddings") or []
                 vec = embeddings[0] if embeddings else None
-        except Exception as e:
+        except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as e:
             logger.warning("Embedding failed: %s", e)
             return None
         if vec:
             self._cache_put(text, vec)
         return vec
 
-    def embed_batch(self, texts: List[str]) -> List[Optional[List[float]]]:
+    def embed_batch(self, texts: list[str]) -> list[list[float] | None]:
         if not texts:
             return []
         # try cache first
-        results: List[Optional[List[float]]] = []
-        misses: List[int] = []
+        results: list[list[float] | None] = []
+        misses: list[int] = []
         for i, t in enumerate(texts):
             c = self._cache_get(t)
             if c is not None:
@@ -150,7 +149,7 @@ class Embedder:
             else:
                 resp.raise_for_status()
                 fresh = resp.json().get("embeddings", [])
-        except Exception as e:
+        except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as e:
             logger.warning("Batch embedding failed: %s", e)
             fresh = [None] * len(miss_texts)
         for slot, vec in zip(misses, fresh):
@@ -163,5 +162,5 @@ class Embedder:
         try:
             resp = requests.get(f"{self.base_url}/api/tags", timeout=5)
             return resp.status_code == 200
-        except Exception:
+        except requests.RequestException:
             return False
